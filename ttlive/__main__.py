@@ -102,6 +102,15 @@ def save_new_config(config_path):
     os.chmod(config_path, 0o600)  # it can hold notification tokens
 
 
+def _network(text):
+    import argparse
+    import ipaddress
+    try:
+        return str(ipaddress.ip_network(text, strict=False))
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e))
+
+
 def cmd_web(args):
     import threading
     import webbrowser
@@ -116,7 +125,7 @@ def cmd_web(args):
     notifier = Notifier(cfg)
     monitor = Monitor(cfg, http, api, notifier,
                       on_channels_changed=lambda names, paused: save_channels(args.config, names, paused))
-    server, url = serve(cfg, http, api, monitor, notifier, args.host, args.port, args.config)
+    server, url = serve(cfg, http, api, monitor, notifier, args.host, args.port, args.config, args.trust)
     app = server.RequestHandlerClass.app
     monitor.on_clip_ready = app.clip_ready
     app.cookie_sync = start_cookie_sync(
@@ -210,6 +219,9 @@ def main(argv=None):
     w.add_argument("--host", default="127.0.0.1",
                    help="address to listen on (0.0.0.0 = reachable from your phone on the home network)")
     w.add_argument("--port", type=int, default=8080)
+    w.add_argument("--trust", action="append", default=[], type=_network, metavar="NETWORK",
+                   help="let devices on this network in without the token, e.g. a VPN: "
+                        "100.64.0.0/10 (Tailscale) or 10.8.0.0/24 (WireGuard); repeatable")
     w.add_argument("--open", action="store_true", help="open the UI in your browser")
     w.add_argument("--public-url", default="",
                    help="address the UI is reached at through a Cloudflare Tunnel or reverse proxy "
