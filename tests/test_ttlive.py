@@ -422,6 +422,29 @@ class WebTests(Base):
             handler.app.token = None
             del handler._local
 
+    def test_trusted_network_needs_no_token(self):
+        import ipaddress
+        handler = self.server.RequestHandlerClass
+        app = handler.app
+        app.token = "secret"
+        real = handler.handle
+        try:
+            def as_vpn(h, addr):
+                h.client_address = (addr, 5000)
+                return real(h)
+            handler.handle = lambda h: as_vpn(h, "100.101.102.103")
+            self.assertEqual(self.call("/api/state")[0], 401)  # nothing trusted yet
+            app.trusted = [ipaddress.ip_network("100.64.0.0/10")]
+            self.assertEqual(self.call("/api/state")[0], 200)
+            self.assertEqual(self.call("/api/state", headers={"X-Forwarded-For": "1.2.3.4"})[0], 401)
+            handler.handle = lambda h: as_vpn(h, "::ffff:100.101.102.103")
+            self.assertEqual(self.call("/api/state")[0], 200)
+            handler.handle = lambda h: as_vpn(h, "192.168.1.9")
+            self.assertEqual(self.call("/api/state")[0], 401)
+        finally:
+            app.token, app.trusted = None, []
+            handler.handle = real
+
     def test_tunnel_requests_are_never_local(self):
         cf = {"Cf-Connecting-Ip": "203.0.113.9"}
         # No token (bound to localhost): a tunnelled request is refused outright

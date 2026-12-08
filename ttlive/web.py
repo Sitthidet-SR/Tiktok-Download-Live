@@ -6,9 +6,11 @@ an access token, kept in .web_token and shown as a QR code in the UI.
 Requests from this computer itself need no token, unless they come through
 a reverse proxy or Cloudflare Tunnel: those arrive from 127.0.0.1 too, so
 any request carrying a proxy header is treated as remote, and with public_url
-set the token is always on.
+set the token is always on. Networks given with --trust (a VPN such as
+Tailscale or WireGuard) are treated like this computer: no token needed.
 """
 
+import ipaddress
 import json
 import logging
 import mimetypes
@@ -36,9 +38,10 @@ PROXY_HEADERS = ("Cf-Connecting-Ip", "Cf-Ray", "X-Forwarded-For", "X-Real-Ip", "
 class App:
     """State shared by all request handlers."""
 
-    def __init__(self, cfg, http, api, monitor, notifier, token=None, config_path=None, port=8080):
+    def __init__(self, cfg, http, api, monitor, notifier, token=None, config_path=None, port=8080, trusted=()):
         self.cfg, self.http, self.api, self.monitor, self.notifier = cfg, http, api, monitor, notifier
         self.token = token
+        self.trusted = [ipaddress.ip_network(n, strict=False) for n in trusted]
         self.config_path, self.port = config_path, port
         self.cookie_sync = None  # set when cookies come from Chrome
         self.account = {"state": "checking", "name": None}
@@ -199,7 +202,18 @@ class Handler(BaseHTTPRequestHandler):
         return any(h in self.headers for h in PROXY_HEADERS)
 
     def _local(self):
-        return self.client_address[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1") and not self._proxied()
+        """From this computer, or from a network given with --trust (e.g. a VPN)."""
+        if self._proxied():
+            return False
+        addr = self.client_address[0]
+        if addr in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+            return True
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            return False
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        return any(ip.version == n.version and ip in n for n in self.app.trusted)
 
     def _authorized(self):
         token = self.app.token
@@ -463,10 +477,10 @@ def load_token(path):
     return token
 
 
-def serve(cfg, http, api, monitor, notifier, host="127.0.0.1", port=8080, config_path=None):
+def serve(cfg, http, api, monitor, notifier, host="127.0.0.1", port=8080, config_path=None, trusted=()):
     need_token = host not in LOOPBACK or cfg.public_url
     token = load_token(cfg.path(".web_token")) if need_token else None
-    app = App(cfg, http, api, monitor, notifier, token, config_path, port)
+    app = App(cfg, http, api, monitor, notifier, token, config_path, port, trusted)
     app.refresh_account()
     app.watch_account()
     app.janitor.start()
@@ -482,4 +496,6 @@ def serve(cfg, http, api, monitor, notifier, host="127.0.0.1", port=8080, config
         log.info("public UI: %s/?token=%s", cfg.public_url, token)
     if token:
         log.warning("the UI is reachable from other devices: only share this link with people you trust")
+    if app.trusted:
+        log.warning("no token needed from: %s", ", ".join(map(str, app.trusted)))
     return server, url
