@@ -12,6 +12,7 @@ import time
 from dataclasses import dataclass, field
 
 from .http_client import CaptchaRequired, RateLimited, TikTokError
+from .merge import MergeQueue, unmerged_sessions
 from .recorder import Recorder
 
 log = logging.getLogger(__name__)
@@ -47,6 +48,8 @@ class Monitor:
         self._disk_checked = 0.0
         self._disk_warned = False
         self.disk_free = None
+        # Retries of merges that failed or never ran (from the web UI, and at start)
+        self.merges = MergeQueue(cfg.ffmpeg, cfg.delete_segments_after_merge, self._merged, notifier)
         now = time.time()
         # Spread the first checks out so channels are not all checked at once
         for i, u in enumerate(cfg.channels):
@@ -136,14 +139,36 @@ class Monitor:
     # ---- main loop --------------------------------------------------
 
     def stop(self):
+        """The program is closing: stop recording and leave merging to the next start."""
         self._stop.set()
         with self.lock:
             recs = list(self.recorders.values())
         for r in recs:
-            r.stop()
+            r.stop(shutdown=True)
+
+    def merge_leftovers(self):
+        """Queue every session that was never merged (the program was closed or crashed
+        while recording, or an earlier merge failed)."""
+        if not self.cfg.merge_on_end:
+            return []
+        with self.lock:
+            active = {os.path.realpath(r.session_dir) for r in self.recorders.values()}
+        found = [d for d in unmerged_sessions(self.cfg.path(self.cfg.output_dir))
+                 if os.path.realpath(d) not in active]
+        for d in found:
+            log.info("merging leftover session %s", d)
+            self.merges.submit(d)
+        return found
+
+    def _merged(self, session_dir, outputs):
+        username = os.path.basename(os.path.dirname(session_dir))
+        if self.on_clip_ready:
+            for out in outputs:
+                self.on_clip_ready(username, out)
 
     def run(self):
         log.info("watching %d channel(s): %s", len(self.channels), ", ".join(self.channels))
+        self.merge_leftovers()
         while not self._stop.is_set():
             self._reap()
             self._check_disk()
@@ -240,8 +265,7 @@ class Monitor:
                     if st:
                         st.status = "offline"
                         st.next_check = time.time() + RECHECK_AFTER_END
-                    if r.output:
-                        done.append((u, r.output))
+                    done.extend((u, out) for out in r.outputs)
         for u, out in done:
             if self.on_clip_ready:
                 try:

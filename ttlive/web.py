@@ -24,7 +24,6 @@ from urllib.parse import parse_qs, unquote, urlparse
 from .config import QUICK_TUNNEL, QUICK_TUNNEL_METRICS, update_config
 from .http_client import CookieError
 from .library import Janitor, delete_clip
-from .merge import merge_session
 from .youtube import YouTube, YouTubeError
 
 log = logging.getLogger(__name__)
@@ -107,25 +106,36 @@ class App:
             if not os.path.isdir(udir):
                 continue
             for e in os.scandir(udir):
-                if e.is_file() and e.name.endswith(".mp4"):
-                    st = e.stat()
-                    rel = f"{user}/{e.name}"
-                    items.append({"kind": "video", "user": user, "name": e.name, "path": rel,
-                                  "size": st.st_size, "time": st.st_mtime,
-                                  "youtube": (uploaded.get(rel) or {}).get("video_id")})
-                elif e.is_dir():
-                    segs = [s for s in os.scandir(e.path) if s.name.endswith(".ts")]
-                    # Already merged (segments kept as a backup): the .mp4 row is enough
-                    if not segs or os.path.exists(e.path + ".mp4"):
-                        continue
-                    items.append({"kind": "session", "user": user, "name": e.name,
-                                  "path": f"{user}/{e.name}", "segments": len(segs),
-                                  "size": sum(s.stat().st_size for s in segs),
-                                  "time": max(s.stat().st_mtime for s in segs),
-                                  "active": os.path.realpath(e.path) in active})
+                try:
+                    item = self._recording_item(user, e, active, uploaded)
+                except OSError:  # deleted under us, e.g. segments removed after a merge
+                    continue
+                if item:
+                    items.append(item)
         items.sort(key=lambda i: i["time"], reverse=True)
         disk = os.statvfs(self.out_dir)
         return {"items": items, "free": disk.f_bavail * disk.f_frsize, "total": disk.f_blocks * disk.f_frsize}
+
+    def _recording_item(self, user, e, active, uploaded):
+        if e.is_file() and e.name.endswith(".mp4"):
+            st = e.stat()
+            rel = f"{user}/{e.name}"
+            return {"kind": "video", "user": user, "name": e.name, "path": rel,
+                    "size": st.st_size, "time": st.st_mtime,
+                    "youtube": (uploaded.get(rel) or {}).get("video_id")}
+        if not e.is_dir():
+            return None
+        segs = [(s.name, s.stat()) for s in os.scandir(e.path) if s.name.endswith(".ts")]
+        # Already merged (segments kept as a backup): the .mp4 row is enough
+        if not segs or os.path.exists(e.path + ".mp4"):
+            return None
+        merge, merge_error = self.monitor.merges.status(e.path)
+        return {"kind": "session", "user": user, "name": e.name,
+                "path": f"{user}/{e.name}", "segments": len(segs),
+                "size": sum(st.st_size for _, st in segs),
+                "time": max(st.st_mtime for _, st in segs),
+                "active": os.path.realpath(e.path) in active,
+                "merge": merge, "merge_error": merge_error}
 
     def base_url(self):
         if self.cfg.public_url == QUICK_TUNNEL:
@@ -301,10 +311,11 @@ class Handler(BaseHTTPRequestHandler):
                 full = self.app.safe_path(str(body.get("path", "")))
                 if not os.path.isdir(full):
                     return self._error(404, "ไม่พบโฟลเดอร์")
-                out = merge_session(full, self.app.cfg.ffmpeg, self.app.cfg.delete_segments_after_merge)
-                if not out:
-                    return self._error(500, "รวมไฟล์ไม่สำเร็จ ดูรายละเอียดใน log")
-                return self._json({"ok": True, "output": os.path.relpath(out, self.app.out_dir)})
+                if full in self.app.active_dirs():
+                    return self._error(409, "ช่องนี้กำลังอัดอยู่ จะรวมไฟล์ให้เองเมื่ออัดเสร็จ")
+                # A big live takes minutes to merge: do it in the background, the gallery shows progress
+                queued = self.app.monitor.merges.submit(full)
+                return self._json({"ok": True, "queued": queued})
             if path == "/api/delete":
                 rel = str(body.get("path", ""))
                 freed = delete_clip(self.app.safe_path(rel), self.app.active_dirs(), self.app.youtube.busy_paths())

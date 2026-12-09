@@ -395,11 +395,15 @@ function renderRecs(force) {
         </div>
       </article>`;
     }
+    const busy = r.merge === "merging" || r.merge === "queued";
+    const label = r.active ? "กำลังอัด" : r.merge === "merging" ? "กำลังรวมไฟล์…" : r.merge === "queued" ? "รอคิวรวมไฟล์"
+      : r.merge === "error" ? "รวมไฟล์ไม่สำเร็จ" : "ยังไม่รวมไฟล์";
     return `<article class="clip session${r.active ? " active" : ""}">
       <div class="thumb ph${r.active ? " active" : ""}">${r.active ? ICON.rec : ICON.layers}${who}</div>
       <div class="clip-body">
-        <div class="clip-text"><b>${esc(when)}</b><span>${r.active ? "กำลังอัด" : "ยังไม่รวมไฟล์"} · ${r.segments} ส่วน · ${fmtBytes(r.size)}</span></div>
-        ${r.active ? "" : `<button class="icon-btn" data-merge="${esc(r.path)}" title="รวมเป็น MP4" aria-label="รวมเป็น MP4">${ICON.merge}</button>
+        <div class="clip-text"><b>${esc(when)}</b><span>${label} · ${r.segments} ส่วน · ${fmtBytes(r.size)}</span>${r.merge === "error" && r.merge_error ? `<span class="merge-err" title="${esc(r.merge_error)}">${esc(r.merge_error)}</span>` : ""}</div>
+        ${r.active ? "" : busy ? `<span class="icon-btn spin" title="${label}" aria-label="${label}">${ICON.merge}</span>`
+        : `<button class="icon-btn" data-merge="${esc(r.path)}" title="${r.merge === "error" ? "รวมเป็น MP4 อีกครั้ง" : "รวมเป็น MP4"}" aria-label="รวมเป็น MP4">${ICON.merge}</button>
         <button class="icon-btn danger" data-del="${esc(r.path)}" data-size="${r.size}" title="ลบไฟล์ย่อยทั้งหมด" aria-label="ลบ ${esc(r.name)}">${ICON.trash}</button>`}
       </div>
     </article>`;
@@ -580,10 +584,9 @@ document.addEventListener("click", async (e) => {
   if (merge) {
     merge.disabled = true;
     merge.classList.add("spin");
-    toast("กำลังรวมไฟล์…");
     try {
       await api("/api/merge", { path: merge.dataset.merge });
-      toast("รวมไฟล์เสร็จแล้ว");
+      toast("เริ่มรวมไฟล์แล้ว คลิปใหญ่อาจใช้เวลาหลายนาที");
     } catch (err) { toast(err.message, true); }
     refreshRecs();
     return;

@@ -323,6 +323,7 @@ code { font-family: var(--mono); font-size: .86em; background: var(--raise); pad
 .clip-text { min-width: 0; flex: 1; }
 .clip-text b { display: block; font-size: 13.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .clip-text span { display: block; font-size: 12px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.clip-text .merge-err { color: var(--red); }
 .clip.session { border-style: dashed; }
 .clip.session.active { border-color: rgba(254, 44, 85, .35); }
 

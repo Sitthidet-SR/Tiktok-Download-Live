@@ -10,7 +10,7 @@ import sys
 
 from .config import load_config
 from .http_client import CookieError, HttpClient, TikTokError
-from .merge import merge_session
+from .merge import MergeError, merge_session
 from .monitor import Monitor
 from .notifier import Notifier
 from .tiktok_api import TikTokApi
@@ -137,7 +137,7 @@ def cmd_web(args):
     finally:
         monitor.stop()
         for r in list(monitor.recorders.values()):
-            r.join(timeout=120)
+            r.join(timeout=60)
 
 
 def cmd_youtube_login(args):
@@ -194,8 +194,12 @@ def cmd_merge(args):
         if not os.path.isdir(d):
             print(f"not a folder: {d}")
             continue
-        out = merge_session(d, args.ffmpeg, args.delete)
-        print(out or f"nothing merged in {d}")
+        try:
+            outs = merge_session(d, args.ffmpeg, args.delete)
+        except MergeError as e:
+            print(f"merge failed in {d}: {e}")
+            continue
+        print("\n".join(outs) or f"nothing merged in {d}")
 
 
 def main(argv=None):

@@ -7,7 +7,7 @@ import threading
 import time
 
 from .http_client import CaptchaRequired, TikTokError
-from .merge import merge_session
+from .merge import MergeError, merge_session
 
 log = logging.getLogger(__name__)
 
@@ -33,13 +33,14 @@ class Recorder(threading.Thread):
         self.cfg, self.api, self.notifier = cfg, api, notifier
         self.username, self.room_id = username, room_id
         self._stop_event = threading.Event()
+        self._shutdown = False  # the program is closing: leave merging to the next start
         self._proc = None
         self._runs = 0
         self._finished = False
         self.started_at = time.time()
         self.quality = ""
         self.phase = "starting"  # starting, recording, reconnecting, merging
-        self.output = None  # final .mp4 once merged
+        self.outputs = []  # final .mp4 file(s) once merged
         self.wait_until = None  # while waiting for a dropped live to come back
         self.stats = {}  # viewers, total_viewers, new_followers, peak_viewers, gift_senders, diamonds, updated
         self._gifters = {}  # user_id -> (name, most coins seen), kept after they leave the room
@@ -47,7 +48,8 @@ class Recorder(threading.Thread):
         stamp = time.strftime("%Y%m%d_%H%M%S")
         self.session_dir = os.path.join(cfg.path(cfg.output_dir), username, f"{username}_{stamp}")
 
-    def stop(self):
+    def stop(self, shutdown=False):
+        self._shutdown = self._shutdown or shutdown
         self._stop_event.set()
         p = self._proc
         if p and p.poll() is None:
@@ -65,13 +67,23 @@ class Recorder(threading.Thread):
         self._finished = True
         summary = self._stats_summary()
         why = "หยุดบันทึกแล้ว" if self._stop_event.is_set() else "ไลฟ์จบ"
-        if self.cfg.merge_on_end:
+        if self.cfg.merge_on_end and self._shutdown and self.bytes_recorded():
+            # A long merge would be killed when the service stops; the next start merges it
+            self.notifier.send(f"⏹ @{self.username} หยุดบันทึกเพราะปิดโปรแกรม "
+                               f"จะรวมไฟล์ให้อัตโนมัติเมื่อเปิดโปรแกรมใหม่{summary}")
+        elif self.cfg.merge_on_end:
             self.phase = "merging"
-            out = self.output = merge_session(self.session_dir, self.cfg.ffmpeg, self.cfg.delete_segments_after_merge)
-            if out:
-                self.notifier.send(f"✅ @{self.username} {why} บันทึกไว้ที่ {out}{summary}")
+            try:
+                outs = self.outputs = merge_session(self.session_dir, self.cfg.ffmpeg,
+                                                    self.cfg.delete_segments_after_merge)
+                err = None
+            except MergeError as e:
+                outs, err = [], e
+            if outs:
+                where = outs[0] if len(outs) == 1 else f"{len(outs)} ไฟล์ (รูปแบบสตรีมเปลี่ยนกลางไลฟ์): " + ", ".join(outs)
+                self.notifier.send(f"✅ @{self.username} {why} บันทึกไว้ที่ {where}{summary}")
             elif self.bytes_recorded():
-                self.notifier.send(f"⚠️ @{self.username} {why} แต่รวมไฟล์เป็น MP4 ไม่สำเร็จ "
+                self.notifier.send(f"⚠️ @{self.username} {why} แต่รวมไฟล์เป็น MP4 ไม่สำเร็จ ({err}) "
                                    f"ไฟล์ย่อยยังอยู่ครบใน {self.session_dir} (กดรวมใหม่ได้ในหน้าเว็บ){summary}")
             else:
                 self.notifier.send(f"⚠️ @{self.username} {why} แต่ไม่ได้ข้อมูลวิดีโอเลย "
