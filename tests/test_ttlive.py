@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ttlive.config import load_config  # noqa: E402
 from ttlive.http_client import CaptchaRequired, CookieError, HttpClient, RateLimited  # noqa: E402
-from ttlive.merge import merge_session  # noqa: E402
+from ttlive.merge import MergeError, MergeQueue, merge_session, unmerged_sessions  # noqa: E402
 from ttlive.recorder import Recorder  # noqa: E402
 from ttlive.tiktok_api import TikTokApi, extract_stream_urls  # noqa: E402
 
@@ -319,7 +319,62 @@ class RecordAndMergeTests(Base):
     def test_merge_nothing(self):
         d = os.path.join(self.tmp, "empty")
         os.makedirs(d)
-        self.assertIsNone(merge_session(d))
+        self.assertEqual(merge_session(d), [])
+
+    def make_ts(self, path, seconds=3, size="320x240", rate=44100, audio_first=False, video=True):
+        inputs = [["-f", "lavfi", "-i", f"sine=sample_rate={rate}:duration={seconds}"]]
+        if video:
+            v = ["-f", "lavfi", "-i", f"testsrc=size={size}:rate=25:duration={seconds}"]
+            inputs = inputs + [v] if audio_first else [v] + inputs
+        args = [a for i in inputs for a in i]
+        maps = [a for n in range(len(inputs)) for a in ("-map", str(n))]
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args, *maps,
+                        "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-f", "mpegts", path],
+                       check=True)
+
+    def session(self, *specs):
+        d = os.path.join(self.tmp, "rec", "alice", "alice_20261209_144600")
+        os.makedirs(d)
+        for i, spec in enumerate(specs):
+            self.make_ts(os.path.join(d, f"alice_20261209_1446{i:02d}_r{i + 1:03d}.ts"), **spec)
+        return d
+
+    def test_reconnect_with_audio_only_start_and_swapped_streams(self):
+        # Used to fail with "Error parsing ADTS frame header" and leave the clip unmerged
+        d = self.session({"video": False, "seconds": 1}, {}, {}, {"audio_first": True})
+        outs = merge_session(d, delete_segments=True)
+        self.assertEqual(outs, [d + ".mp4", d + "_2.mp4"])
+        self.assertGreater(self.duration(outs[0]), 5)  # both normal parts in the first file
+        self.assertGreater(self.duration(outs[1]), 2)
+        self.assertFalse(os.path.exists(d))
+
+    def test_resolution_change_makes_a_second_file(self):
+        d = self.session({}, {"size": "640x360"})
+        self.assertEqual(len(merge_session(d)), 2)
+        self.assertTrue(os.path.exists(d))  # segments kept unless asked
+
+    def test_not_enough_disk_keeps_segments(self):
+        from unittest import mock
+        d = self.session({})
+        with mock.patch("ttlive.merge.shutil.disk_usage", return_value=mock.Mock(free=1000)):
+            with self.assertRaises(MergeError):
+                merge_session(d, delete_segments=True)
+        self.assertFalse(os.path.exists(d + ".mp4"))
+        self.assertTrue(os.listdir(d))
+
+    def test_queue_merges_leftovers_in_the_background(self):
+        d = self.session({}, {})
+        out_dir = os.path.join(self.tmp, "rec")
+        self.assertEqual(unmerged_sessions(out_dir), [d])
+        done = threading.Event()
+        got = []
+        q = MergeQueue("ffmpeg", True, on_done=lambda s, outs: (got.append(outs), done.set()))
+        self.assertTrue(q.submit(d))
+        self.assertFalse(q.submit(d))  # already queued
+        self.assertTrue(done.wait(60))
+        self.assertEqual(got, [[d + ".mp4"]])
+        self.assertEqual(q.status(d), (None, None))
+        self.assertEqual(unmerged_sessions(out_dir), [])
 
 
 class WebTests(Base):
@@ -463,6 +518,25 @@ class WebTests(Base):
         app.set_auto_upload(False)
         app.clip_ready("alice", os.path.join(app.out_dir, "alice", "a.mp4"))
         self.assertEqual(len(started), 1)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+    def test_merge_runs_in_the_background(self):
+        d = os.path.join(self.tmp, "recordings", "alice", "alice_20261209_023900")
+        os.makedirs(d)
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                        "testsrc=size=160x120:rate=10:duration=2", "-c:v", "libx264", "-preset", "ultrafast",
+                        "-f", "mpegts", os.path.join(d, "alice_20261209_023900_r001.ts")], check=True)
+        sessions = [i for i in json.loads(self.call("/api/recordings")[1])["items"] if i["kind"] == "session"]
+        self.assertEqual([(i["path"], i["merge"]) for i in sessions], [("alice/alice_20261209_023900", None)])
+        code, body = self.call("/api/merge", {"path": "alice/alice_20261209_023900"})
+        self.assertEqual(code, 200, body)
+        for _ in range(100):
+            if os.path.exists(d + ".mp4") and not self.monitor.merges.status(d)[0]:
+                break
+            time.sleep(0.2)
+        paths = [i["path"] for i in json.loads(self.call("/api/recordings")[1])["items"]]
+        self.assertIn("alice/alice_20261209_023900.mp4", paths)
+        self.assertNotIn("alice/alice_20261209_023900", paths)
 
     def test_delete_clip_and_auto_delete_setting(self):
         self.assertEqual(self.call("/api/delete", {"path": "../cookies.txt"})[0], 403)

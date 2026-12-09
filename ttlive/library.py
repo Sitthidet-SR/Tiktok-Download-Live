@@ -6,6 +6,8 @@ import os
 import shutil
 import threading
 
+from .merge import is_merging
+
 log = logging.getLogger(__name__)
 GB = 1024 ** 3
 
@@ -28,6 +30,8 @@ def delete_clip(full, active_dirs=(), busy=()):
     if os.path.isdir(real):
         if real in active_dirs:
             raise ValueError("ช่องนี้กำลังอัดอยู่ ลบไม่ได้จนกว่าจะอัดเสร็จ")
+        if is_merging(real):
+            raise ValueError("กำลังรวมไฟล์นี้อยู่ ลบไม่ได้จนกว่าจะรวมเสร็จ")
         if any(not n.endswith((".ts", ".txt")) for n in os.listdir(real)):
             raise ValueError("โฟลเดอร์นี้มีไฟล์อื่นปนอยู่ จึงไม่ลบให้")
         size = sum(os.path.getsize(p) for p in glob.glob(os.path.join(real, "*")))
